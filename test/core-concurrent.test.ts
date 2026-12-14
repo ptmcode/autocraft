@@ -20,7 +20,9 @@ import { defaultWriteMode } from "../src/db/write-mode.ts";
 import { tripStage, resumeTrips } from "../src/data/control/trips.ts";
 import { reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { reviewFacts, ownEdges, workspaceSlotFree } from "../src/item/facts.ts";
-import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
+import { loadItemRow, openQuestion, writeItemRow } from "../src/data/item/index.ts";
+import { isFenced, setFence } from "../src/db/fence.ts";
+import { takeLease } from "../src/db/leader.ts";
 import { endRun, insertRun, insertTask, moveTask, tasksOf, triesAt, runsOf } from "../src/data/task/index.ts";
 import { claim as claimTask } from "../src/runner/core-steps.ts";
 import { createEnv } from "../src/build/envs.ts";
@@ -562,6 +564,67 @@ test("random histories on 4 connections keep the item invariants under item doma
   }
 });
 
+test("pipelined item steps: one event sent on two connections at once applies once; a deferred write that predicted wrong runs again without the pipeline; a lost fence writes nothing", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  try {
+    const [a, b] = [await t.open({ app: true }), await t.open({ app: true })];
+    await a.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+    await setDomains(a, "item");
+    const item: ItemKey = { repo: "app", number: 1 };
+    const by = { login: "mira", at: T0, via: "github" as const };
+    const command = (key: string, text: string, words: Command[]): ItemEvent => ({ item, at: T0, key, kind: "command", by, commands: words, text });
+    await reduceItem(a, command("comment:start", "review", [{ word: "review" }]), deps);
+    const lines = async (key: string) => Number(((await a.prepare("SELECT count(*) AS n FROM item_events WHERE repo = ? AND number = ? AND event_key = ?").get(item.repo, item.number, key)) as { n: unknown }).n);
+
+    // Both steps run pipelined under the item's domain: the second reads the first's line under the lock and changes nothing.
+    const twice = command("comment:twice", "hold", [{ word: "hold" }]);
+    const [x, y] = await Promise.all([reduceItem(a, twice, deps), reduceItem(b, twice, deps)]);
+    assert.equal(await lines("comment:twice"), 1, "one history line for the event");
+    assert.equal([x, y].filter((r) => r.changed).length, 1, "one of the two steps applied it");
+    assert.equal((await loadItemRow(a, item))?.state, (await loadItemRow(b, item))?.state);
+
+    // A version that moved: the deferred compare-and-set fails the message, and the write runs again to give its own answer.
+    const row = (await loadItemRow(a, item))!;
+    assert.equal(await a.write(() => writeItemRow(a, { ...row, updatedAt: T0 }, row.version - 1), { locks: [itemDomain(item)], pipeline: true }), false);
+    assert.equal((await loadItemRow(a, item))?.version, row.version, "the row as it was");
+    // The same failure on a later read whose caller swallows its error: the transaction still fails and runs again, and what the
+    // failed try queued for after its commit never runs.
+    let tries = 0, hooks = 0;
+    const answer = await a.write(async () => {
+      tries++;
+      a.afterCommit(() => { hooks++; });
+      const wrote = await writeItemRow(a, { ...row, updatedAt: T0 }, row.version - 1);
+      await loadItemRow(a, item).catch(() => null);
+      return wrote;
+    }, { locks: [itemDomain(item)], pipeline: true });
+    assert.deepEqual({ answer, tries, hooks }, { answer: false, tries: 2, hooks: 1 });
+    // A unique violation inside an attempt is rolled back to its savepoint, and the pipelined write goes on and commits.
+    const line = (key: string) => a.prepare("INSERT INTO item_events (repo, number, at, kind, event_key, state_after, line) VALUES (?, ?, ?, 'command', ?, 'idle', 'x')").run(item.repo, item.number, T0, key);
+    await a.write(async () => {
+      const dup = await a.attempt(() => line("comment:start")).then(() => null, (e: unknown) => e);
+      assert.deepEqual({ code: (dup as { code?: string } | null)?.code, index: (dup as { constraint?: string } | null)?.constraint }, { code: "23505", index: "item_events_key" });
+      await line("comment:after-attempt");
+    }, { locks: [itemDomain(item)], pipeline: true });
+    assert.equal(await lines("comment:after-attempt"), 1, "the write committed after the failed attempt");
+    // A batch inside the pipelined write keeps one result per statement.
+    const q = queryDb(a);
+    const batched = await a.write(async () => {
+      await loadItemRow(a, item);
+      return await q.batch([q.k.selectNoFrom((eb) => eb.lit(1).as("n")), q.k.selectNoFrom((eb) => eb.lit(2).as("n"))]);
+    }, { locks: [itemDomain(item)], pipeline: true });
+    assert.deepEqual(batched.map((r) => Number(r.rows[0]?.n)), [1, 2]);
+
+    // Another copy took the runner's lease: the step's one message carries the fence check, and nothing of it commits.
+    setFence({ role: "runner", epoch: Number((await takeLease(a, "runner", "me", 60_000))!.epoch) });
+    await a.prepare("UPDATE leader_leases SET epoch = epoch + 1").run();
+    await assert.rejects(reduceItem(a, command("comment:fenced", "resume", [{ word: "resume" }]), deps), (e) => isFenced(e));
+    assert.equal(await lines("comment:fenced"), 0, "no line of the fenced step");
+  } finally {
+    setFence(null);
+    await t.close();
+  }
+});
+
 // A person's command (request(), src/commands/request.ts) sent while the pipeline writes the same item: its write declares the
 // item's domain, so it waits for the item's other writers instead of failing on conflicts with them, and is recorded.
 test("serializable mode, item domain: commands sent while 3 connections write the same item are all recorded", { skip: needsPg, timeout: 120_000 }, async () => {
@@ -757,7 +820,7 @@ test("calls domains: a submit and a withdrawal of one leased call end it once, a
       await check.prepare("UPDATE remote_calls SET lease_secret_hash = ? WHERE id = ?").run(sha256hex(secret), id);
       const lease: LiveLease = {
         id, jobId: null, runId: null, login: "u0", promptId: "classify.item", items: [], repo: null, repos: [], root: null, secretHash: sha256hex(secret), tokenId: tokenId!, tier: "small",
-        model: "m", askedModel: "haiku", step: "classify", attempt: 1, maxAttempts: 3, leasedAt: CALL_NOW - 5000, parentId: null, forLogin: null, refusals: 0, setupRetries: 0, leaseTimeoutMs: null, startedAt: null, timeoutMs: 60_000,
+        model: "m", askedModel: "haiku", step: "classify", attempt: 1, maxAttempts: 3, leasedAt: CALL_NOW - 5000, parentId: null, forLogin: null, refusals: 0, setupRetries: 0, leaseTimeoutMs: null, startedAt: null, timeoutMs: 60_000, workspace: false,
       };
       const [a, b] = [workers[round % WORKERS]!, workers[(round + 1) % WORKERS]!];
       const submit = submitLease(a, lease, { reply: "ok", model: "m", usage: null, turns: 1, sessionId: null, tools: [], durationMs: 10 }, CALL_NOW);
@@ -816,7 +879,7 @@ test("merge domain: one repo's car openings and landings run one at a time (dist
 
     // Two landings of one car: the second sees the first's record and writes none.
     const car = Number((await a.prepare("SELECT id FROM merge_batches WHERE repo = ? ORDER BY id LIMIT 1").get(TRAIN_A))!.id);
-    const landing = { repo: TRAIN_A, car, at: TRAIN_AT, mainSha: "m1", runId: "r4", by: "pipeline", members: [{ number: 1, head: "h1", path: "maintainer" as const }] };
+    const landing = { repo: TRAIN_A, car, at: TRAIN_AT, mainSha: "m1", runId: "r4", by: "pipeline", members: [{ number: 1, head: "h1" }] };
     const locks = [itemDomain({ repo: TRAIN_A, number: 1 }), mergeDomain(TRAIN_A)];
     const land1 = holdOpen(a, locks, () => recordCarLanded(a, landing));
     await sleep(100);
@@ -833,13 +896,13 @@ test("merge domain: one repo's car openings and landings run one at a time (dist
     const [car2] = await openBurst(a, [carOf(TRAIN_A, [5])], TRAIN_AT, "r5");
     const otherItem = holdOpen(a, [itemDomain({ repo: TRAIN_A, number: 99 })]);
     await sleep(100);
-    assert.ok(await settlesWithin(recordCarLanded(b, { ...landing, car: car2!.id, members: [{ number: 5, head: "h5", path: "rule" }] }), 2_000), "another item's write does not hold the landing");
+    assert.ok(await settlesWithin(recordCarLanded(b, { ...landing, car: car2!.id, members: [{ number: 5, head: "h5" }] }), 2_000), "another item's write does not hold the landing");
     otherItem.release();
     await otherItem.done;
     const [car3] = await openBurst(a, [carOf(TRAIN_A, [6])], TRAIN_AT, "r6");
     const member = holdOpen(a, [itemDomain({ repo: TRAIN_A, number: 6 })]);
     await sleep(100);
-    const land3 = recordCarLanded(b, { ...landing, car: car3!.id, members: [{ number: 6, head: "h6", path: "rule" }] });
+    const land3 = recordCarLanded(b, { ...landing, car: car3!.id, members: [{ number: 6, head: "h6" }] });
     await waits(land3, 200, "a member's item write holds the landing");
     member.release();
     await Promise.all([member.done, land3]);
@@ -910,7 +973,7 @@ test("item domain: a sync write of an item runs beside another item's held write
   }
 });
 
-test("item domain: a sync write that binds a new author id runs again under the writer lock exclusive, after another item's held write", { skip: needsPg, timeout: 60_000 }, async () => {
+test("item domain: a sync write binds a new author id in a write of its own under the writer lock exclusive, after another item's held write", { skip: needsPg, timeout: 60_000 }, async () => {
   const t = await testDatabase();
   const holds: { release: () => void }[] = [];
   try {

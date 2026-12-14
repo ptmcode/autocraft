@@ -10,15 +10,16 @@ import { Transient } from "../src/mirror.ts";
 import { exec as realExec, type Exec } from "../src/github/exec.ts";
 import { EMPTY_TREE } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
-import { loadTrain, openBurst, recordEjections, saveMainMark, updateCars } from "../src/data/merge/train.ts";
+import { loadOutsideSeen, loadTrain, openBurst, recordEjections, saveMainMark, saveOutsideSeen, updateCars } from "../src/data/merge/train.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { land, landedAlready, planLanding } from "../src/merge/train/land.ts";
 import { loadMergeCheck, saveMergeCheck } from "../src/data/merge/checks.ts";
-import { handleOutside, isOutsidePush, stranded } from "../src/merge/train/outside.ts";
+import { handleOutside, isOutsidePush, outsideSettle, stranded } from "../src/merge/train/outside.ts";
 import { newFailures, outsideFailures } from "../src/merge/train/redmain.ts";
-import { leftQueue, repinFailed, startPending } from "../src/merge/train/pass.ts";
-import { CAR_FIX_NOTE, TIP_MISSING } from "../src/merge/train/ci.ts";
-import { CAR_PUBLISH_TRIES } from "../src/stages/registry.ts";
+import { leftQueue, repinFailed, startPending, trainPass } from "../src/merge/train/pass.ts";
+import { CAR_FIX_NOTE, NOT_GRANTED, TIP_MISSING } from "../src/merge/train/ci.ts";
+import { startLayers } from "../src/merge/train/failure.ts";
+import { CAR_PUBLISH_TRIES, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../src/stages/registry.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import type { BuildInput } from "../src/merge/train/build.ts";
 import type { Car, CarCi, PassCtx, Train, Waiting } from "../src/merge/train/types.ts";
@@ -1029,6 +1030,40 @@ test("an outside push cancels the cars and rebuilds every queued PR on the new h
   await w.db.close();
 });
 
+test("a burst of outside pushes is rebuilt on once, after the default branch stops moving, and a steady stream at the latest after the bound", async () => {
+  const at = (ms: number) => new Date(Date.parse(T0) + ms);
+  const min = 60_000;
+  // Each pass runs in a job of its own: the series goes through merge_repo_state between them.
+  const w = await world();
+  const pass = async (head: string, t: number): Promise<string | null> => {
+    const r = outsideSettle(await loadOutsideSeen(w.db, REPO), head, at(t));
+    await saveOutsideSeen(w.db, REPO, r.seen, at(t).toISOString());
+    return r.until;
+  };
+  // Three PRs merged on GitHub a minute apart: the train waits while the head keeps moving.
+  assert.ok(await pass("a", 0), "the first push waits");
+  assert.ok(await pass("b", 1 * min), "a second push starts the wait again");
+  assert.ok(await pass("c", 2 * min));
+  assert.ok(await pass("c", 2 * min + OUTSIDE_SETTLE_MS - 1), "still within the settle time of the last push");
+  assert.equal(await pass("c", 2 * min + OUTSIDE_SETTLE_MS), null, "rebuilt once, on the last head");
+  // A rebuild that could not run keeps the series: the next pass tries again without a new wait.
+  assert.equal(await pass("c", 2 * min + OUTSIDE_SETTLE_MS + 2 * min), null, "tried again at once");
+  // Still not rebuilt past the bound, a new head is not waited on either: the series keeps its first push until the pass ends it.
+  assert.equal(await pass("d", 2 * min + OUTSIDE_SETTLE_MAX_MS + 1 * min), null, "a new head after failed rebuilds past the bound is rebuilt on at once");
+  // The rebuild ends the series in the write that accepts its head; a stream of pushes every two minutes never settles, and is
+  // rebuilt on at the first pass past the bound after its first push.
+  await saveMainMark(w.db, REPO, { sha: "d", by: "outside", at: at(30 * min).toISOString() });
+  assert.equal(await loadOutsideSeen(w.db, REPO), null);
+  const start = 60 * min;
+  let rebuiltAt: number | null = null;
+  for (let t = start; t <= start + 2 * OUTSIDE_SETTLE_MAX_MS && rebuiltAt === null; t += 2 * min) {
+    if (await pass(`s${t}`, t) === null) rebuiltAt = t;
+  }
+  assert.ok(rebuiltAt !== null && rebuiltAt > start, "a push after an accepted head waits its own quiet time");
+  assert.ok(rebuiltAt - start <= OUTSIDE_SETTLE_MAX_MS + 2 * min, "a stream of pushes is not waited on much past the bound");
+  await w.db.close();
+});
+
 test("a failure two cars with different PRs share, or that no PR of its car explains, points at the default branch", () => {
   const car = (id: number, prs: number[]): Car => ({ id, members: prs.map((n) => ({ number: n, head: `h${n}`, resolved: false })) }) as Car;
   const x = { id: "test x" }, y = { id: "test y" }, z = { id: "src/lib.rs:10" };
@@ -1091,5 +1126,92 @@ test("the reads after a landing's push do not use the pass's reserve, so a PR pu
   await land(ctx, train, planLanding(train, new Set([cars[1]!.id]), m0));
   assert.equal(await w.remoteMain(), c2, "the car landed");
   assert.deepEqual(await merged(w.db), [1], "only the PR GitHub shows at its landed head is recorded merged");
+  await w.db.close();
+});
+
+test("a merge pause started during a pass counts no start try on a newly closed car, while a hold still does", async () => {
+  for (const kind of ["paused", "held"] as const) {
+    const w = await world();
+    const m0 = await w.commit("base");
+    await w.pushMain(m0);
+    await saveMainMark(w.db, REPO, { sha: m0, by: "train", at: T0 });
+    const pr1 = await w.commit("pr 1", m0);
+    const waiting = await queue(w.db, [{ number: 1, head: pr1 }]);
+    // Pause or hold after the queue snapshot was read, before carGrant runs in ci.start.
+    if (kind === "paused") await pause(w.db, 1, pr1);
+    else await hold(w.db, 1);
+    const { ci } = fakeCi();
+    const start: CarCi["start"] = async () => ({ ok: false, error: NOT_GRANTED });
+    const later = new Date(Date.parse(T0) + 60 * 60_000);
+    const res = await trainPass(w.db, REPO, waiting, { log: () => {}, failure: { rebuild: { who: { name: "t", email: "t@example.com" } } } }, {
+      exec: w.exec,
+      querier: querier(new Map([[1, pr1]])) as never,
+      afterLanding: querier(new Map([[1, pr1]])) as never,
+      now: () => later,
+      root: dirname(w.git.dir),
+      mainHead: async () => m0,
+      ci: { ...ci, start, tipGreen: async () => ({ green: false, why: "not green", pending: false }) },
+    });
+    const train = await loadTrain(w.db, REPO);
+    assert.equal(train.cars.length, 1, `${kind}: the newly closed car is stored`);
+    assert.equal(train.cars[0]!.state, "checking", `${kind}: the car stays checking`);
+    assert.equal(train.cars[0]!.pr, null, `${kind}: no integration PR opened`);
+    assert.deepEqual(res.events.filter((e) => e.kind === "joined-car").map((e) => e.item.number), [1], `${kind}: joined-car still emits`);
+    if (kind === "paused") {
+      assert.equal(train.cars[0]!.summary, null, "paused: no start try or error summary is recorded");
+    } else {
+      assert.equal(train.cars[0]!.summary, `CI not started (start try 1): ${NOT_GRANTED}`, "held: records start try 1");
+    }
+    await w.db.close();
+  }
+});
+
+test("a merge pause started during a rebuild keeps a rebuilt car's summary intact without recording a start failure", async () => {
+  for (const kind of ["paused", "held"] as const) {
+    const w = await world();
+    const { m0, waiting, heads } = await twoCars(w);
+    const outside = await w.commit("someone else's push", m0);
+    if (kind === "paused") await pause(w.db, 1, heads.get(1)!);
+    else await hold(w.db, 1);
+    const { ci } = fakeCi();
+    const start: CarCi["start"] = async () => ({ ok: false, error: NOT_GRANTED });
+    const events: MergeEvent[] = [];
+    const train = await loadTrain(w.db, REPO);
+    const ctx = ctxOf(w, waiting.slice(0, 1), heads, { ...ci, start }, events);
+    const build = async (_git: unknown, input: BuildInput) => {
+      const tip = await w.commit(`car on ${input.base.slice(0, 7)}`, input.base, ...input.prs.map((p) => p.head));
+      return { tip, merged: input.prs.map((p) => ({ number: p.number, head: p.head, commit: tip, resolved: false })), unresolved: [], later: [] };
+    };
+    const after = await handleOutside(ctx, train, outside, { build: build as never, who: { name: "t", email: "t@example.com" } });
+    assert.equal(after.cars.length, 1, `${kind}: one rebuilt car`);
+    assert.equal(after.cars[0]!.state, "checking", `${kind}: stays checking`);
+    assert.equal(after.cars[0]!.pr, null, `${kind}: no integration PR opened`);
+    const row = await w.db.k.selectFrom("merge_batches").select(["state", "summary"]).where("id", "=", after.cars[0]!.id).executeTakeFirstOrThrow();
+    if (kind === "paused") {
+      assert.deepEqual(row, { state: "checking", summary: null }, "paused: summary stays intact with no start failure");
+      assert.equal(after.cars[0]!.summary, null);
+    } else {
+      assert.deepEqual(row, { state: "checking", summary: `CI not started: ${NOT_GRANTED}` }, "held: records start failure");
+    }
+    await w.db.close();
+  }
+});
+
+test("a merge pause started during a split keeps the new car's summary intact while emitting joined-car", async () => {
+  const w = await world();
+  const m0 = await w.commit("base");
+  await w.pushMain(m0);
+  const pr1 = await w.commit("pr 1", m0);
+  const waiting = await queue(w.db, [{ number: 1, head: pr1 }]);
+  await pause(w.db, 1, pr1);
+  const { ci } = fakeCi();
+  const start: CarCi["start"] = async () => ({ ok: false, error: NOT_GRANTED });
+  const events: MergeEvent[] = [];
+  const ctx = ctxOf(w, waiting, new Map([[1, pr1]]), { ...ci, start }, events);
+  const cars = await startLayers(ctx, { base: m0, root: m0, below: null, belowCount: 0, splitOf: 1, why: "rebuilt after #2 was ejected", layers: [[{ number: 1, head: pr1 }]] });
+  assert.equal(cars.length, 1);
+  const row = await w.db.k.selectFrom("merge_batches").select(["state", "summary"]).where("id", "=", cars[0]!.id).executeTakeFirstOrThrow();
+  assert.deepEqual(row, { state: "checking", summary: "rebuilt after #2 was ejected" }, "keeps the split reason without appending a start failure");
+  assert.deepEqual(events.filter((e) => e.kind === "joined-car").map((e) => e.item.number), [1]);
   await w.db.close();
 });
