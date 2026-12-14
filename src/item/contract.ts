@@ -362,9 +362,9 @@ export function delayedAfter(wait: Wait): WaitBound {
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
 
-/** PRs per checks query: 100 check contexts each keeps a query well under GitHub's node limit (src/github/pr-checks.ts). */
+/** The most PRs per checks query; a repo whose heads carry many checks gets fewer (checksPerQuery in src/github/pr-checks.ts). */
 export const CHECKS_PER_QUERY = 40;
-/** PRs the CI read takes per repo in one pass: two checks queries (src/item/ci-poll.ts). */
+/** PRs the CI read takes per repo in one pass: two checks queries of a repo with few checks per head (src/item/ci-poll.ts). */
 export const CI_READ_PER_REPO = 2 * CHECKS_PER_QUERY;
 
 /** The least time CI at a head may take to report a first check before AutoCraft restarts its runs (design 5.1). */
@@ -791,9 +791,22 @@ export type ItemRow = {
    * Absent or null: no such request.
    */
   reviewAskedAt?: string | null;
+  /**
+   * The answers people gave in their own words on the item (`answer <words>`, never a chosen option's text), oldest first, at most
+   * ANSWERS_KEPT. Each later work task of the item carries them (TaskTrigger.answers), so the session and the gate read them as
+   * they read the task's own instruction. A push by anyone but AutoCraft (a head-moved event not `own`) or a reopen clears them.
+   * Absent or null: none.
+   */
+  answers?: KeptAnswer[] | null;
   version: number;
   updatedAt: string;
 };
+
+/** A person's answer in their own words (ItemRow.answers): who gave it, when, to which question, and the words as they wrote them. */
+export type KeptAnswer = { login: string; at: string; questionId: number | null; words: string };
+
+/** How many of a person's answers an item keeps for its later tasks (ItemRow.answers): the newest. */
+export const ANSWERS_KEPT = 10;
 
 // ---- facts (2.7, 2.8) -----------------------------------------------------------------------------------------------------
 
